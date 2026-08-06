@@ -1,87 +1,46 @@
-# Core-Toolset A/B Eval Harness
+# hermes-toolperf-evals
 
-The hard A/B evaluation used for the August 2026 core-toolset performance
-batch (tracker: [#77056](https://github.com/NousResearch/hermes-agent/issues/77056)).
-It measures whether a set of tool-layer changes actually reduces model waste —
-LLM turns, tool calls, tool errors, retries, result bytes, wall clock — on a
-battery of **error-inducing tasks**, each derived from a waste class measured
-in real production traffic.
+The complete eval set behind the hermes-agent core-toolset performance batch —
+15 PRs + 1 integration fix, all merged
+(tracker: [hermes-agent#77056](https://github.com/NousResearch/hermes-agent/issues/77056)).
 
-## Design
+Built from production session-DB mining (~1.5M messages), a schema token
+audit, and NVIDIA NeMo Relay ATOF traces for ground-truth turn accounting.
 
-- **Two arms, one variable.** `baseline` and `fixes` runs differ ONLY by
-  `PYTHONPATH` (a checkout of `origin/main` vs your integration branch). Same
-  Hermes home, same model, same tasks, same reps.
-- **Tasks are traps.** Each of the 9 tasks is constructed so a specific
-  failure class fires: `python` vs `python3`/venv confusion, an
-  already-applied patch, an ambiguous multi-match edit, wrong-casing search,
-  hidden-dir search, giant truncated output, cd-heavy multi-dir work, a
-  blocklist-tripping inline script, and a paginated big-file read. A change
-  that claims to fix a waste class must move the needle on its trap.
-- **Scoring is from traces, not self-report.** Metrics come from NeMo Relay
-  ATOF traces emitted by the run itself (`llm`/`tool` scope events), plus wall
-  clock and a per-task programmatic success check (marker strings + on-disk
-  verification).
-- **Resume-safe.** Completed `run_id`s in `meta.jsonl` are skipped, so a
-  killed battery continues where it left off. Startup crashes (nonzero exit
-  with empty output) are NOT recorded — they retry on resume instead of
-  polluting cells (this bit the first pass of the Aug 2026 run).
+## Layout
 
-## Setup
+| dir | what |
+|---|---|
+| `abeval/` | The hard A/B eval: 9 error-inducing benchmark cases, baseline-tree vs fixes-tree (arms differ only by `PYTHONPATH`), 2 models × 3 reps, ATOF-scored. This is the harness behind the published before/after numbers. Parameterized — see its README. |
+| `bench/` | The earlier 11-task baseline battery (8 generic + 3 hint-targeted) that established the waste profile. Preserved as recovered; original hardcoded paths noted in its README. |
+| `analysis/` | The mined data: `CANDIDATES.md` (P1–P14 pain points with magnitudes from the 400k-message window) and `PR_DESIGNS.md` (per-PR designs with the DB frequency justifying each rule). |
+| `docs/` | `METHODOLOGY.md` — how the targets were derived (the answer to "how did you find these"); `RESULTS.md` — the full A/B tables + honest readout. |
 
-1. Create a dedicated Hermes home with credentials for the models under test:
+## The 9 A/B benchmark cases
 
-   ```bash
-   export ABEVAL_HOME=/tmp/abeval-home
-   mkdir -p "$ABEVAL_HOME"
-   # minimal config.yaml + provider key, e.g. OpenRouter:
-   cat > "$ABEVAL_HOME/config.yaml" <<'YAML'
-   model:
-     provider: openrouter
-   YAML
-   printf 'OPENROUTER_API_KEY=%s\n' "$KEY" > "$ABEVAL_HOME/.env"
-   HERMES_HOME=$ABEVAL_HOME hermes plugins enable observability/nemo_relay
-   ```
+`err_python_env`, `err_replay_patch`, `err_ambiguous_edit`, `err_case_search`,
+`err_hidden_search`, `err_big_output`, `err_multi_dir`, `err_inline_script`,
+`err_big_file_read` — each derived from a mined production waste class, with a
+sandbox fixture and a deterministic success marker.
 
-2. Prepare the two trees:
+## Headline numbers (weak model, where tool-ergonomics waste manifests)
 
-   ```bash
-   git worktree add /tmp/abeval-baseline origin/main
-   # fixes tree = your integration branch checkout
-   ```
+−21% LLM turns · −29% tool calls · tool errors and retry-after-error → 0 ·
+−33% result bytes into context · −23% wall clock. Strong model: parity (it
+already recovers in one turn — which is why weak-model runs are the signal).
 
-## Run
+## Running the A/B eval against your own model (e.g. Nemotron Ultra)
 
 ```bash
-cd scripts/toolperf_abeval
-export ABEVAL_ROOT=/tmp/abeval-workspace   # results + sandboxes land here
-export ABEVAL_HOME=/tmp/abeval-home
-./run_all.sh /tmp/abeval-baseline /path/to/fixes-tree 3 \
-  "anthropic/claude-sonnet-4.5" "qwen/qwen3-coder-30b-a3b-instruct"
+cd abeval
+./run_all.sh <baseline-tree> <fixes-tree> [reps] [models...]
 ```
 
-108 runs (2 models x 2 arms x 9 tasks x 3 reps) took ~2.5h on the original
-battery. Re-print tables any time:
+The harness shells out to the `hermes` CLI; any provider model id works.
+Startup crashes (nonzero exit, empty output) retry on resume instead of being
+recorded as data points. Report the mean of ≥3 reps per cell; n=3 deltas
+under a few percent are noise.
 
-```bash
-python3 ab_eval.py report --models "anthropic/claude-sonnet-4.5,qwen/qwen3-coder-30b-a3b-instruct"
-```
-
-## Reading the results
-
-- Weak models are the signal. Strong models recover from most induced errors
-  in one turn, so expect parity there; the fixes' win shows up as fewer
-  turns/tool calls/errors on the weak model. The Aug 2026 batch measured
-  −21% turns, −29% tool calls, errors→0, −23% wall on
-  qwen3-coder-30b, with sonnet-4.5 at parity.
-- Success-rate deltas at n=3 are noise. Audit any sub-100% cell run-by-run
-  (read `meta.jsonl` `tail`) before calling it a regression.
-- The eval can catch product gaps on BOTH arms — e.g. the original run found
-  the hidden-file search probe only fired on total-zero-match searches
-  (fixed on main since).
-
-## Extending
-
-Add a task by appending to `TASKS` (the prompt), `make_sandbox` (the trap),
-and `SUCCESS` (the programmatic check). Keep checks strict and mechanical —
-marker strings and on-disk state, never judge-by-vibes.
+The A/B harness also ships inside hermes-agent at `scripts/toolperf_abeval/`
+(landed in PR #79162); this repo is the canonical home for the full eval set
+including the pieces that don't belong in the product tree.
