@@ -1,4 +1,9 @@
-# A/B eval results (2026-08-02 run)
+# A/B eval results (2026-08-02 original run — published to tracker #77056)
+
+> **Note:** the raw traces of this run were lost with `/tmp`; the tables below
+> are the published record. The canonical, fully reproducible dataset with
+> checked-in traces is `results/2026-08-06_rerun/`, which also documents where
+> the rerun differs from (and where it corroborates) these numbers.
 
 **Setup:** baseline = clean hermes-agent `origin/main`; fixes = all-15-PR
 integration branch. Arms differ ONLY by `PYTHONPATH`. 9 error-inducing tasks

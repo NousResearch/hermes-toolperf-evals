@@ -14,7 +14,8 @@ audit, and NVIDIA NeMo Relay ATOF traces for ground-truth turn accounting.
 | `abeval/` | The hard A/B eval: 9 error-inducing benchmark cases, baseline-tree vs fixes-tree (arms differ only by `PYTHONPATH`), 2 models × 3 reps, ATOF-scored. This is the harness behind the published before/after numbers. Parameterized — see its README. |
 | `bench/` | The earlier 11-task baseline battery (8 generic + 3 hint-targeted) that established the waste profile. Preserved as recovered; original hardcoded paths noted in its README. |
 | `analysis/` | The mined data: `CANDIDATES.md` (P1–P14 pain points with magnitudes from the 400k-message window) and `PR_DESIGNS.md` (per-PR designs with the DB frequency justifying each rule). |
-| `docs/` | `METHODOLOGY.md` — how the targets were derived (the answer to "how did you find these"); `RESULTS.md` — the full A/B tables + honest readout. |
+| `results/` | Checked-in run data. `2026-08-06_rerun/` is the canonical reproducible dataset: pinned SHAs, meta.jsonl per cell, full ATOF traces, regeneration instructions, and an honest readout vs the Aug 2 published numbers. |
+| `docs/` | `METHODOLOGY.md` — how the targets were derived (the answer to "how did you find these"); `RESULTS.md` — the Aug 2 published A/B tables + readout (raw traces lost; superseded as canonical by `results/2026-08-06_rerun/`). |
 
 ## The 9 A/B benchmark cases
 
