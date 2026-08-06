@@ -10,15 +10,20 @@ ATOF/ATIF tracing enabled, then scores each trajectory:
 Usage:
   python bench_tools.py run  --tag baseline --repeat 2
   python bench_tools.py score --tag baseline
-Results land in /tmp/hermes-toolperf/results/<tag>/.
+
+Environment:
+  BENCH_ROOT   working/results root                  (default: ./bench-workspace)
+  BENCH_REPO   hermes-agent tree to put on PYTHONPATH (required for `run`)
+  BENCH_HOME   HERMES_HOME for runs                   (default: $BENCH_ROOT/home)
+Results land in $BENCH_ROOT/results/<tag>/.
 """
 import json, os, re, shutil, subprocess, sys, time
 from pathlib import Path
 from collections import Counter
 
-ROOT = Path("/tmp/hermes-toolperf")
-REPO = Path("/home/teknium/.hermes/hermes-agent/.worktrees/hermes-1fbbf0c0")
-HOME = ROOT / "home"
+ROOT = Path(os.environ.get("BENCH_ROOT", "bench-workspace")).resolve()
+REPO = Path(os.environ["BENCH_REPO"]).resolve() if os.environ.get("BENCH_REPO") else None
+HOME = Path(os.environ.get("BENCH_HOME", str(ROOT / "home"))).resolve()
 
 # Task battery: each exercises core terminal/file tool behavior where the DB
 # mining showed waste. Fresh sandbox dir per run.
@@ -142,6 +147,8 @@ def make_sandbox(work: Path):
     return proj
 
 def run(tag: str, repeat: int, only=None):
+    if REPO is None:
+        sys.exit("BENCH_REPO must point at a hermes-agent tree for `run`")
     resdir = ROOT / "results" / tag
     resdir.mkdir(parents=True, exist_ok=True)
     meta = []
@@ -262,6 +269,9 @@ def score(tag: str):
     print(f"\nTOTAL n={n} ok={agg['ok']}/{n} llm={agg['llm']} tools={agg['tools']} errs={agg['errs']} kb={agg['kb']} wall={agg['wall']:.0f}s")
 
 if __name__ == "__main__":
+    if len(sys.argv) < 2 or "--tag" not in sys.argv:
+        print(__doc__)
+        sys.exit(2)
     cmd = sys.argv[1]
     tag = sys.argv[sys.argv.index("--tag") + 1]
     if cmd == "run":

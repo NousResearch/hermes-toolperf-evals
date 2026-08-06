@@ -16,14 +16,19 @@ Scores per trajectory: total turns, tool calls, tool errors, wasted turns
 
 ## Note on paths
 
-This file is preserved as recovered from the original run (replayed out of
-the Hermes session DB after `/tmp` was wiped). `ROOT`, `REPO`, and `HOME` at
-the top are hardcoded to the original run box — point them at your own trees
-before running. The `abeval/` harness is the parameterized, maintained
-entrypoint; this battery is kept for provenance and for the 3 hint tasks not
-carried into the A/B set.
+Originally recovered from the Hermes session DB after `/tmp` was wiped; now
+parameterized like the A/B harness:
 
 ```bash
+export BENCH_ROOT=/tmp/bench-workspace      # results + sandboxes (default ./bench-workspace)
+export BENCH_REPO=/path/to/hermes-agent     # tree to benchmark (required)
+export BENCH_HOME=/path/to/eval-home        # configured Hermes home (default $BENCH_ROOT/home)
+export BENCH_MODEL=provider/model-id        # optional model override
+
 python bench_tools.py run   --tag baseline --repeat 2
 python bench_tools.py score --tag baseline
 ```
+
+The `abeval/` harness is the maintained before/after entrypoint; this battery
+is kept for the broader task mix and the 3 hint tasks not carried into the
+A/B set.
