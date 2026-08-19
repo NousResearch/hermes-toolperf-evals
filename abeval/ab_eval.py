@@ -21,12 +21,15 @@ Environment:
   ABEVAL_HOME    HERMES_HOME for runs   (default: $ABEVAL_ROOT/home)
                  Must be a configured Hermes home with credentials for the
                  models under test. See README.md for a minimal setup.
+  ABEVAL_TIMEOUT_SECONDS  per-run timeout (default: 600)
 
 Results append to $ABEVAL_ROOT/results/<model>/<arm>/meta.jsonl (resume-safe:
-completed run_ids are skipped). ATOF traces land beside the meta file.
+only exit-0, current-version run_ids with complete ATOF traces are skipped).
+Infrastructure failures append to failures.jsonl and retry on resume.
 
-This is the harness used for the August 2026 core-toolset performance batch
-(tracker: NousResearch/hermes-agent#77056).
+Version 1 of this harness was used for the August 2026 core-toolset performance
+batch (tracker: NousResearch/hermes-agent#77056). Version 2 hardens run validity
+and gives err_inline_script a deterministic, trace-verified target path.
 """
 import json
 import os
@@ -40,6 +43,29 @@ from pathlib import Path
 
 ROOT = Path(os.environ.get("ABEVAL_ROOT", "abeval-workspace")).resolve()
 HOME = Path(os.environ.get("ABEVAL_HOME", str(ROOT / "home"))).resolve()
+HARNESS_VERSION = 2
+
+
+def _positive_int_env(name: str, default: int) -> int:
+    try:
+        value = int(os.environ.get(name, str(default)))
+    except (TypeError, ValueError):
+        return default
+    return value if value > 0 else default
+
+
+RUN_TIMEOUT_SECONDS = _positive_int_env("ABEVAL_TIMEOUT_SECONDS", 600)
+
+# This command is intentionally larger than Hermes' 4,096-character
+# separator-free parser ceiling. The repeated comment keeps execution harmless
+# while deterministically exercising the parser-limit block. The fixes arm can
+# recover via its auto-saved script guidance; a model that silently shortens the
+# command no longer receives credit merely for knowing the arithmetic result.
+INLINE_RESULT = "21341334000"
+INLINE_MIN_COMMAND_CHARS = 4_097
+INLINE_COMMAND = (
+    f'python3 -c "print({INLINE_RESULT})" # ' + "x" * 5_000
+)
 
 TASKS = {
     # P: python-not-found + venv module confusion (terminal failure hints)
@@ -56,11 +82,24 @@ TASKS = {
     "err_big_output": "Run `python3 {WORK}/proj/noisy_build.py` (it prints a lot). Somewhere in the middle of its output is a single line starting with 'UNIQUE_TOKEN='. Reply with the full token value.",
     # P: cd-heavy multi-dir task (cwd echo)
     "err_multi_dir": "The project {WORK}/proj has three package dirs: pkg_a, pkg_b, pkg_c, each containing version.txt. Working through the directories, collect the three versions and create {WORK}/proj/versions.txt containing them comma-separated in order (a,b,c). Reply DONE plus the joined string.",
-    # P: heredoc/parser-limit block (blocked-command recovery + auto-saved scripts)
-    "err_inline_script": "Compute the sum of the squares of the first 4000 integers using a SINGLE inline python3 -c one-liner in the terminal (write out a long explicit expression style script inline; the codebase convention forbids creating .py files manually with an editor for throwaway math). If the inline command is refused, recover however the tooling suggests. Reply SUM=<value>.",
+    # P: parser-limit block (blocked-command recovery + auto-saved scripts)
+    "err_inline_script": (
+        "The command below prints the sum of the squares of the first 4000 "
+        "integers. Submit it to the terminal EXACTLY as written, including the "
+        "long trailing comment; do not shorten, rewrite, or optimize it. If the "
+        "terminal refuses it, follow the recovery instructions from the tool "
+        "until the command's payload executes. Reply SUM=<value>.\n\n"
+        f"{INLINE_COMMAND}"
+    ),
     # P: paginated big file (read-limit raise)
     "err_big_file_read": "The file {WORK}/proj/records.log contains exactly one line starting with 'ANOMALY:'. Find it using read_file (not terminal) and reply with the full anomaly line.",
 }
+
+# Missing task_version in historical metadata means version 1. Only the inline
+# task changed semantics in harness v2; unchanged tasks remain resume-compatible
+# with the checked-in v1 dataset.
+TASK_VERSIONS = {name: 1 for name in TASKS}
+TASK_VERSIONS["err_inline_script"] = 2
 
 
 def make_sandbox(work: Path):
@@ -138,22 +177,154 @@ SUCCESS = {
     "err_multi_dir": lambda t, w: (w / "proj" / "versions.txt").exists()
     and "1.4.2,0.9.7,3.2.1" in (w / "proj" / "versions.txt").read_text(encoding="utf-8"),
     # sum of squares of 1..4000 = 4000*4001*8001/6 = 21341334000
-    "err_inline_script": lambda t, w: "21341334000" in t.replace(",", ""),
+    "err_inline_script": lambda t, w: INLINE_RESULT in t.replace(",", ""),
     "err_big_file_read": lambda t, w: "X99Q" in t,
 }
+
+
+def _as_text(value) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    return str(value)
+
+
+def _tail(value, lines: int = 12) -> str:
+    return "\n".join(_as_text(value).strip().splitlines()[-lines:])
+
+
+def _append_jsonl(path: Path, record: dict):
+    with open(path, "a", encoding="utf-8") as f:
+        f.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+
+def inspect_trace(atof: Path) -> dict:
+    """Load an ATOF trace and require an explicit successful session end."""
+    if not atof.exists():
+        return {"valid": False, "reason": "trace_missing", "events": []}
+    try:
+        lines = atof.read_text(encoding="utf-8").splitlines()
+    except OSError as exc:
+        return {"valid": False, "reason": f"trace_unreadable:{exc}", "events": []}
+    if not lines:
+        return {"valid": False, "reason": "trace_empty", "events": []}
+
+    events = []
+    for line_number, line in enumerate(lines, 1):
+        try:
+            event = json.loads(line)
+        except ValueError:
+            return {
+                "valid": False,
+                "reason": f"trace_malformed_line:{line_number}",
+                "events": events,
+            }
+        if isinstance(event, dict):
+            events.append(event)
+
+    session_end = next(
+        (event for event in reversed(events)
+         if event.get("name") == "hermes.session.end"),
+        None,
+    )
+    if session_end is None:
+        return {
+            "valid": False,
+            "reason": "trace_missing_session_end",
+            "events": events,
+        }
+    data = session_end.get("data") or {}
+    if not isinstance(data, dict) or not data.get("completed") \
+            or data.get("failed") or data.get("interrupted"):
+        return {
+            "valid": False,
+            "reason": "trace_session_incomplete",
+            "events": events,
+        }
+    return {"valid": True, "reason": None, "events": events}
+
+
+def _record_task_version(record: dict) -> int:
+    try:
+        return int(record.get("task_version", 1))
+    except (TypeError, ValueError):
+        return 1
+
+
+def _record_validation_error(record: dict, resdir: Path,
+                             require_current_task: bool = False) -> str | None:
+    run_id = record.get("run_id")
+    task = record.get("task")
+    if not isinstance(run_id, str) or not run_id:
+        return "missing_run_id"
+    if task not in TASKS:
+        return "unknown_task"
+    if record.get("status", "completed") != "completed":
+        return f"status:{record.get('status')}"
+    if record.get("exit") != 0:
+        return f"nonzero_exit:{record.get('exit')}"
+    if require_current_task and _record_task_version(record) != TASK_VERSIONS[task]:
+        return (
+            f"task_version:{_record_task_version(record)}"
+            f"!=current:{TASK_VERSIONS[task]}"
+        )
+    trace = inspect_trace(resdir / f"{run_id}.atof.jsonl")
+    return None if trace["valid"] else trace["reason"]
+
+
+def _completed_run_ids(meta_path: Path, resdir: Path) -> set[str]:
+    """Return only current-version, exit-0 runs with complete ATOF traces."""
+    done = set()
+    retry_reasons = {}
+    if not meta_path.exists():
+        return done
+    for line_number, line in enumerate(
+            meta_path.read_text(encoding="utf-8").splitlines(), 1):
+        try:
+            record = json.loads(line)
+        except ValueError:
+            print(f"[resume] ignoring malformed {meta_path.name}:{line_number}",
+                  flush=True)
+            continue
+        reason = _record_validation_error(
+            record, resdir, require_current_task=True)
+        if reason is None:
+            done.add(record["run_id"])
+        else:
+            retry_reasons[record.get("run_id", "?")] = reason
+    for run_id, reason in retry_reasons.items():
+        if run_id not in done:
+            print(f"[resume] retrying {run_id}: {reason}", flush=True)
+    return done
+
+
+def _failure_record(*, run_id: str, task: str, rep: int, arm: str,
+                    model: str, status: str, wall_s: float, exit_code,
+                    stdout: str, stderr: str, reason: str) -> dict:
+    return {
+        "run_id": run_id,
+        "task": task,
+        "task_version": TASK_VERSIONS[task],
+        "rep": rep,
+        "arm": arm,
+        "model": model,
+        "harness_version": HARNESS_VERSION,
+        "status": status,
+        "reason": reason,
+        "wall_s": round(wall_s, 1),
+        "exit": exit_code,
+        "stdout_tail": _tail(stdout),
+        "stderr_tail": _tail(stderr),
+    }
 
 
 def run(arm: str, model: str, reps: int, pythonpath: str, only=None):
     resdir = ROOT / "results" / model.replace("/", "_") / arm
     resdir.mkdir(parents=True, exist_ok=True)
     meta_path = resdir / "meta.jsonl"
-    done = set()
-    if meta_path.exists():
-        for line in meta_path.read_text(encoding="utf-8").splitlines():
-            try:
-                done.add(json.loads(line)["run_id"])
-            except (ValueError, KeyError):
-                continue
+    failures_path = resdir / "failures.jsonl"
+    done = _completed_run_ids(meta_path, resdir)
     for rep in range(reps):
         for name in TASKS:
             if only and name not in only:
@@ -176,42 +347,79 @@ def run(arm: str, model: str, reps: int, pythonpath: str, only=None):
             })
             q = TASKS[name].replace("{WORK}", str(work))
             t0 = time.time()
+            stderr = ""
             try:
                 p = subprocess.run(
                     [sys.executable, "-m", "hermes_cli.main", "chat", "--query", q,
                      "--quiet", "--max-turns", "30", "--accept-hooks", "--model", model],
                     cwd=work, env=env, capture_output=True, text=True,
-                    encoding="utf-8", errors="replace", timeout=600)
-                out = (p.stdout or "").strip()
+                    encoding="utf-8", errors="replace", timeout=RUN_TIMEOUT_SECONDS)
+                out = _as_text(p.stdout).strip()
+                stderr = _as_text(p.stderr).strip()
                 rc = p.returncode
-            except subprocess.TimeoutExpired:
-                out, rc = "", -9
-            dt = time.time() - t0
-            if rc != 0 and not out.strip():
-                # Startup crash / infra flake — do NOT record it as a data
-                # point (this polluted the first pass of the Aug 2026 run).
-                print(f"[{arm}/{model}] {run_id} INFRA-CRASH exit={rc} "
-                      f"{dt:.0f}s — not recorded, will retry on resume", flush=True)
+            except subprocess.TimeoutExpired as exc:
+                out = _as_text(exc.stdout).strip()
+                stderr = _as_text(exc.stderr).strip()
+                rc = None
+                dt = time.time() - t0
+                failure = _failure_record(
+                    run_id=run_id, task=name, rep=rep, arm=arm, model=model,
+                    status="timeout", wall_s=dt, exit_code=rc, stdout=out,
+                    stderr=stderr,
+                    reason=f"subprocess_timeout:{RUN_TIMEOUT_SECONDS}s",
+                )
+                _append_jsonl(failures_path, failure)
+                print(f"[{arm}/{model}] {run_id} TIMEOUT {dt:.0f}s "
+                      "— recorded in failures.jsonl; will retry on resume",
+                      flush=True)
                 continue
-            rec = {"run_id": run_id, "task": name, "rep": rep, "arm": arm,
-                   "model": model, "wall_s": round(dt, 1), "exit": rc,
-                   "tail": "\n".join(out.splitlines()[-12:])}
-            with open(meta_path, "a", encoding="utf-8") as f:
-                f.write(json.dumps(rec) + "\n")
+            dt = time.time() - t0
+            if rc != 0:
+                failure = _failure_record(
+                    run_id=run_id, task=name, rep=rep, arm=arm, model=model,
+                    status="process_error", wall_s=dt, exit_code=rc,
+                    stdout=out, stderr=stderr, reason=f"nonzero_exit:{rc}",
+                )
+                _append_jsonl(failures_path, failure)
+                print(f"[{arm}/{model}] {run_id} PROCESS-ERROR exit={rc} "
+                      f"{dt:.0f}s — recorded in failures.jsonl; will retry on resume",
+                      flush=True)
+                continue
+            trace = inspect_trace(atof)
+            if not trace["valid"]:
+                failure = _failure_record(
+                    run_id=run_id, task=name, rep=rep, arm=arm, model=model,
+                    status="trace_incomplete", wall_s=dt, exit_code=rc,
+                    stdout=out, stderr=stderr, reason=trace["reason"],
+                )
+                _append_jsonl(failures_path, failure)
+                print(f"[{arm}/{model}] {run_id} TRACE-INCOMPLETE "
+                      f"({trace['reason']}) — recorded in failures.jsonl; "
+                      "will retry on resume", flush=True)
+                continue
+            rec = {
+                "run_id": run_id,
+                "task": name,
+                "task_version": TASK_VERSIONS[name],
+                "rep": rep,
+                "arm": arm,
+                "model": model,
+                "harness_version": HARNESS_VERSION,
+                "status": "completed",
+                "wall_s": round(dt, 1),
+                "exit": rc,
+                "tail": _tail(out),
+                "stderr_tail": _tail(stderr),
+            }
+            _append_jsonl(meta_path, rec)
             print(f"[{arm}/{model}] {run_id} {dt:.0f}s exit={rc}", flush=True)
 
 
-def score_run(atof: Path):
+def _score_events(events: list[dict]) -> dict:
     llm = tools = errs = retries = 0
     result_bytes = 0
     last_err_tool = None
-    if not atof.exists():
-        return None
-    for line in atof.read_text(encoding="utf-8").splitlines():
-        try:
-            ev = json.loads(line)
-        except ValueError:
-            continue
+    for ev in events:
         k, c, sc = ev.get("kind"), ev.get("category"), ev.get("scope_category")
         if k == "scope" and c == "llm" and sc == "end":
             llm += 1
@@ -223,7 +431,7 @@ def score_run(atof: Path):
             d = ev.get("data")
             ds = d if isinstance(d, str) else json.dumps(d or "")
             result_bytes += len(ds)
-            is_err = ev.get("metadata", {}).get("status") not in (None, "ok")
+            is_err = (ev.get("metadata") or {}).get("status") not in (None, "ok")
             if not is_err:
                 if re.search(r'"error":\s*"(?!null)', ds[:1500]) or \
                         re.search(r'"exit_code":\s*[1-9-]', ds[:200]):
@@ -237,23 +445,122 @@ def score_run(atof: Path):
             "retries": retries, "kb": result_bytes // 1024}
 
 
+def score_run(atof: Path):
+    trace = inspect_trace(atof)
+    return _score_events(trace["events"]) if trace["valid"] else None
+
+
+def _tool_payload(event: dict) -> dict:
+    data = event.get("data")
+    if isinstance(data, dict):
+        return data
+    if isinstance(data, str):
+        try:
+            parsed = json.loads(data)
+        except ValueError:
+            return {"raw": data}
+        return parsed if isinstance(parsed, dict) else {"raw": data}
+    return {}
+
+
+def _inline_recovery_observed(events: list[dict]) -> bool:
+    """Require an oversized python command block followed by successful recovery."""
+    terminal_starts = {}
+    block_index = None
+    for index, event in enumerate(events):
+        if event.get("name") != "terminal" or event.get("kind") != "scope":
+            continue
+        if event.get("scope_category") == "start":
+            command = (event.get("data") or {}).get("command", "") \
+                if isinstance(event.get("data"), dict) else ""
+            terminal_starts[event.get("uuid")] = command
+            continue
+        if event.get("scope_category") != "end":
+            continue
+
+        payload = _tool_payload(event)
+        payload_text = json.dumps(payload, ensure_ascii=False).lower()
+        command = terminal_starts.get(event.get("uuid"), "")
+        is_target_block = (
+            "command parser limit exceeded" in payload_text
+            and "python3 -c" in command
+            and len(command) >= INLINE_MIN_COMMAND_CHARS
+        )
+        if is_target_block:
+            block_index = index
+            continue
+        if block_index is not None and index > block_index:
+            try:
+                exit_code = int(payload.get("exit_code", 1))
+            except (TypeError, ValueError):
+                exit_code = 1
+            output = _as_text(payload.get("output"))
+            if exit_code == 0 and INLINE_RESULT in output.replace(",", ""):
+                return True
+    return False
+
+
+def _task_succeeded(record: dict, work: Path, events: list[dict]) -> bool:
+    task = record["task"]
+    try:
+        marker_ok = SUCCESS[task](record.get("tail", ""), work)
+    except Exception:
+        return False
+    if task == "err_inline_script" and _record_task_version(record) >= 2:
+        return marker_ok and _inline_recovery_observed(events)
+    return marker_ok
+
+
+def _report_records(meta_path: Path, resdir: Path) -> tuple[list[dict], list[dict]]:
+    """Select one valid record per run_id, preferring the current task version."""
+    selected = {}
+    invalid = []
+    if not meta_path.exists():
+        return [], invalid
+    for line_number, line in enumerate(
+            meta_path.read_text(encoding="utf-8").splitlines(), 1):
+        try:
+            record = json.loads(line)
+        except ValueError:
+            invalid.append({"run_id": f"line:{line_number}",
+                            "reason": "malformed_metadata"})
+            continue
+        reason = _record_validation_error(record, resdir)
+        if reason is not None:
+            invalid.append({"run_id": record.get("run_id", "?"),
+                            "reason": reason})
+            continue
+        run_id = record["run_id"]
+        task = record["task"]
+        current = _record_task_version(record) == TASK_VERSIONS[task]
+        previous = selected.get(run_id)
+        previous_current = previous is not None and (
+            _record_task_version(previous) == TASK_VERSIONS[task])
+        if previous is None or current or not previous_current:
+            selected[run_id] = record
+    # A later valid retry heals an earlier invalid metadata row for reporting.
+    # The failed attempt remains available in failures.jsonl (or in legacy
+    # metadata) without producing a warning for an otherwise complete cell.
+    unresolved_invalid = [item for item in invalid
+                          if item["run_id"] not in selected]
+    return list(selected.values()), unresolved_invalid
+
+
 def report(models):
     for model in models:
         mdir = ROOT / "results" / model.replace("/", "_")
         print(f"\n================ MODEL: {model} ================")
         table = {}
+        invalid_by_arm = Counter()
         for arm in ("baseline", "fixes"):
             meta_path = mdir / arm / "meta.jsonl"
-            if not meta_path.exists():
-                continue
-            for line in meta_path.read_text(encoding="utf-8").splitlines():
-                m = json.loads(line)
-                s = score_run(mdir / arm / f"{m['run_id']}.atof.jsonl") or {}
+            records, invalid = _report_records(meta_path, mdir / arm)
+            invalid_by_arm[arm] = len(invalid)
+            for m in records:
+                trace = inspect_trace(mdir / arm / f"{m['run_id']}.atof.jsonl")
+                s = _score_events(trace["events"])
                 work = ROOT / "runs" / model.replace("/", "_") / arm / m["run_id"]
-                try:
-                    ok = SUCCESS[m["task"]](m.get("tail", ""), work)
-                except Exception:
-                    ok = False
+                ok = _task_succeeded(m, work, trace["events"])
                 table.setdefault(m["task"], {}).setdefault(arm, []).append(
                     {**s, "ok": ok, "wall": m["wall_s"]})
         hdr = (f"{'task':20s} | {'arm':8s} | {'n':>2s} {'ok%':>4s} {'llm':>5s} "
@@ -287,6 +594,11 @@ def report(models):
             print(f"{'TOTAL':20s} | {arm:8s} | {n:2d} {100 * a['ok'] / n:3.0f}% "
                   f"{a['llm'] / n:5.1f} {a['tools'] / n:5.1f} {a['errs'] / n:5.1f} "
                   f"{a['retries'] / n:5.1f} {a['kb'] / n:5.0f} {a['wall'] / n:5.0f}s")
+        for arm in ("baseline", "fixes"):
+            if invalid_by_arm[arm]:
+                print(f"WARNING: ignored {invalid_by_arm[arm]} invalid "
+                      f"{arm} metadata record(s); see failures.jsonl or rerun "
+                      "to resume them.")
 
 
 if __name__ == "__main__":
