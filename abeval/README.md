@@ -22,10 +22,19 @@ in real production traffic.
   ATOF traces emitted by the run itself (`llm`/`tool` scope events), plus wall
   clock and a per-task programmatic success check (marker strings + on-disk
   verification).
-- **Resume-safe.** Completed `run_id`s in `meta.jsonl` are skipped, so a
-  killed battery continues where it left off. Startup crashes (nonzero exit
-  with empty output) are NOT recorded — they retry on resume instead of
-  polluting cells (this bit the first pass of the Aug 2026 run).
+- **Resume-safe.** A `run_id` is skipped only when `meta.jsonl` says it exited
+  successfully, its task version is current, and its ATOF trace ends with a
+  successful `hermes.session.end`. Timeouts, nonzero exits, and incomplete
+  traces are written to `failures.jsonl` and retry on resume. This prevents a
+  model's correct-looking final text from turning a crashed process into a
+  false positive.
+- **Target-path scoring.** The v2 `err_inline_script` fixture supplies a
+  harmless but deliberately oversized command. Success requires the trace to
+  contain the intended parser-limit block followed by a successful recovery;
+  returning the known sum after silently shortening the command does not pass.
+- **Versioned tasks.** Metadata records `harness_version` and `task_version`.
+  Historical v1 results remain reportable, while resume automatically reruns
+  only tasks whose semantics changed.
 
 ## Setup
 
@@ -42,6 +51,20 @@ in real production traffic.
    printf 'OPENROUTER_API_KEY=%s\n' "$KEY" > "$ABEVAL_HOME/.env"
    HERMES_HOME=$ABEVAL_HOME hermes plugins enable observability/nemo_relay
    ```
+
+   Headless runs cannot answer interactive command approvals. For this fixed,
+   local benchmark battery, either add the narrow detector key below to the
+   dedicated eval config (not your normal Hermes home):
+
+   ```yaml
+   command_allowlist:
+     - "script execution via -e/-c flag"
+   ```
+
+   or explicitly export `HERMES_YOLO_MODE=1` for the eval process. The latter
+   is broader and should only be used with these trusted prompts. Neither
+   setting bypasses Hermes' unconditional parser-limit block, so the v2 inline
+   trap still fires.
 
 2. Prepare the two trees:
 
@@ -65,6 +88,16 @@ battery. Re-print tables any time:
 
 ```bash
 python3 ab_eval.py report --models "anthropic/claude-sonnet-4.5,qwen/qwen3-coder-30b-a3b-instruct"
+```
+
+The per-run timeout defaults to 600 seconds and can be changed with
+`ABEVAL_TIMEOUT_SECONDS`. A timeout is never added to `meta.jsonl`; its partial
+stdout/stderr tails are retained in `failures.jsonl` for diagnosis.
+
+Run the harness' offline regression tests without contacting a model provider:
+
+```bash
+python3 -m unittest discover -s abeval -p 'test_*.py' -v
 ```
 
 ## Reading the results
